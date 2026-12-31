@@ -258,6 +258,15 @@ fun App(vm: MainVM = viewModel()) {
         )
     } else {
         val timeFmt = remember { SimpleDateFormat("HH:mm dd/MM", Locale.getDefault()) }
+        val startScan = {
+            msg = null
+            pendingSlitCam = tab == 1
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED
+            ) { if (tab == 1) slitScanning = true else scanning = true }
+            else camPerm.launch(Manifest.permission.CAMERA)
+        }
+        Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Label Scan", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
@@ -270,13 +279,6 @@ fun App(vm: MainVM = viewModel()) {
             Spacer(Modifier.height(8.dp))
             if (tab == 0) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = {
-                    msg = null
-                    pendingSlitCam = false
-                    if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
-                        == PackageManager.PERMISSION_GRANTED
-                    ) scanning = true else camPerm.launch(Manifest.permission.CAMERA)
-                }) { Text("Quét tem") }
                 OutlinedButton(onClick = { msg = null; phieuSlit = false; showPhieu = true }) { Text("Xuất phiếu kiểm tồn") }
             }
 
@@ -316,19 +318,12 @@ fun App(vm: MainVM = viewModel()) {
             val q = query.trim().uppercase()
             val shown = if (q.isEmpty()) rolls
             else rolls.filter { it.lot.uppercase().contains(q) || it.item.uppercase().contains(q) }
-            LazyColumn {
+            LazyColumn(contentPadding = PaddingValues(bottom = 110.dp)) {
                 items(shown, key = { it.id }) { r ->
                     RollRow(r, lookupImport(imports, r.lot)?.date) { toDelete = r }
                 }
             }
             } else {
-                Button(onClick = {
-                    msg = null
-                    pendingSlitCam = true
-                    if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
-                        == PackageManager.PERMISSION_GRANTED
-                    ) slitScanning = true else camPerm.launch(Manifest.permission.CAMERA)
-                }) { Text("Quét tem cắt") }
                 OutlinedButton(onClick = { msg = null; phieuSlit = true; showPhieu = true }) { Text("Xuất phiếu kiểm tồn") }
 
                 msg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -349,7 +344,7 @@ fun App(vm: MainVM = viewModel()) {
                 val sq = slitQuery.trim().uppercase()
                 val shownSlits = if (sq.isEmpty()) slits
                 else slits.filter { it.lot.uppercase().contains(sq) || it.item.uppercase().contains(sq) }
-                LazyColumn {
+                LazyColumn(contentPadding = PaddingValues(bottom = 110.dp)) {
                     items(shownSlits, key = { it.id }) { s ->
                         SlitRow(
                             s,
@@ -360,6 +355,16 @@ fun App(vm: MainVM = viewModel()) {
                     }
                 }
             }
+        }
+        // Nút quét nổi ở giữa dưới: bấm bằng ngón cái một tay
+        ExtendedFloatingActionButton(
+            onClick = { startScan() },
+            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 20.dp),
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary
+        ) {
+            Text(if (tab == 1) "📷  Quét tem cắt" else "📷  Quét tem", style = MaterialTheme.typography.titleMedium)
+        }
         }
     }
 
