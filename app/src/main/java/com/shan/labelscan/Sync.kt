@@ -1,6 +1,7 @@
 package com.shan.labelscan
 
 import android.content.Context
+import androidx.room.withTransaction
 import androidx.work.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -97,6 +98,13 @@ object Sheets {
         return j
     }
 
+    data class SlitRemote(
+        val item: String, val width: Int, val length: Int, val lot: String,
+        val qty: Int, val scannedAt: Long, val device: String
+    )
+
+    data class ImportRow(val lot: String, val date: String, val maker: String, val dest: String)
+
     private fun num(o: JSONObject, key: String): Int {
         val v = o.opt(key)
         return when (v) {
@@ -119,6 +127,43 @@ object Sheets {
                 o.optString("device")
             )
         }.filter { it.lot.isNotBlank() }
+    }
+
+    /** Cuộn cắt (tab "Slit"). */
+    suspend fun slits(url: String, secret: String): List<SlitRemote> = withContext(Dispatchers.IO) {
+        val sep = if ('?' in url) '&' else '?'
+        val j = call("$url${sep}action=slits&secret=${URLEncoder.encode(secret, "UTF-8")}", "GET", null)
+        val arr = j.optJSONArray("rows") ?: JSONArray()
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            SlitRemote(
+                o.optString("item"), num(o, "width"), num(o, "length"), o.optString("lot"),
+                num(o, "qty"), (o.opt("scannedAt") as? Number)?.toLong() ?: 0L, o.optString("device")
+            )
+        }.filter { it.item.isNotBlank() && it.lot.isNotBlank() && it.width > 0 && it.length > 0 && it.qty > 0 }
+    }
+
+    suspend fun pushSlits(url: String, secret: String, list: List<Slit>) = withContext(Dispatchers.IO) {
+        val ops = JSONArray()
+        for (s in list) {
+            val o = JSONObject()
+            o.put("op", if (s.deleted) "delete" else "upsert")
+                .put("item", s.item).put("width", s.width).put("length", s.length).put("lot", s.lot)
+            if (!s.deleted) o.put("qty", s.qty).put("scannedAt", s.scannedAt).put("device", s.device)
+            ops.put(o)
+        }
+        call(url, "POST", JSONObject().put("secret", secret).put("slitOps", ops).toString())
+    }
+
+    /** Danh sách nhập hàng (tab "Imports"). */
+    suspend fun imports(url: String, secret: String): List<ImportRow> = withContext(Dispatchers.IO) {
+        val sep = if ('?' in url) '&' else '?'
+        val j = call("$url${sep}action=imports&secret=${URLEncoder.encode(secret, "UTF-8")}", "GET", null)
+        val arr = j.optJSONArray("rows") ?: JSONArray()
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            ImportRow(o.optString("lot"), o.optString("date"), o.optString("maker"), o.optString("dest"))
+        }.filter { it.lot.isNotBlank() && Regex("\\d{4}-\\d{2}-\\d{2}").matches(it.date) }
     }
 
     suspend fun push(url: String, secret: String, rolls: List<Roll>) = withContext(Dispatchers.IO) {
@@ -173,6 +218,30 @@ object SheetSync {
                 dao.update(l.copy(item = r.item, thickness = r.thickness, width = r.width, length = r.length, device = r.device))
             }
         }
+        // 3) Danh sách nhập hàng (không bắt buộc: lỗi ở đây không làm hỏng lần đồng bộ)
+        try {
+            val imp = Sheets.imports(url, secret)
+            if (imp.isNotEmpty()) {
+                val list = imp.map { Import(normLot(it.lot), it.lot, it.date, it.maker, it.dest) }
+                    .filter { it.key.isNotEmpty() }
+                AppDb.get(c).withTransaction {
+                    dao.clearImports()
+                    dao.insertImports(list)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // 4) Cuộn cắt (slit)
+        try {
+            syncSlits(c, url, secret)
+        } catch (e: Sheets.SheetError) {
+            throw Sheets.SheetError(
+                "Tab Cắt (slit) chưa đồng bộ được: ${e.message}. Hãy dán lại Code.gs mới vào Apps Script " +
+                    "và triển khai phiên bản mới."
+            )
+        }
+
         // Cuộn đã đồng bộ mà không còn trên Sheet (bị xoá ở máy khác) -> xoá khỏi máy này.
         // Bỏ qua khi Sheet trống để tránh mất dữ liệu nếu có lỗi.
         if (remote.isNotEmpty()) {
@@ -180,6 +249,40 @@ object SheetSync {
             val gone = local.filter { it.synced && !it.deleted && it.lot !in lots }.map { it.id }
             if (gone.isNotEmpty()) dao.deleteIds(gone)
         }
+    }
+}
+
+private suspend fun syncSlits(c: Context, url: String, secret: String) {
+    val dao = AppDb.get(c).dao()
+    val pending = dao.unsyncedSlits()
+    if (pending.isNotEmpty()) {
+        Sheets.pushSlits(url, secret, pending)
+        dao.markSlitsSynced(pending.filter { !it.deleted }.map { it.id })
+        dao.deleteSlitIds(pending.filter { it.deleted }.map { it.id })
+    }
+    val remote = Sheets.slits(url, secret)
+    val local = dao.everythingSlits()
+    val byKey = local.associateBy { slitKey(it.item, it.width, it.length, it.lot) }
+    for (r in remote) {
+        val l = byKey[slitKey(r.item, r.width, r.length, r.lot)]
+        if (l == null) {
+            dao.insertSlit(
+                Slit(
+                    item = r.item, width = r.width, length = r.length, lot = r.lot, qty = r.qty,
+                    scannedAt = if (r.scannedAt > 0) r.scannedAt else System.currentTimeMillis(),
+                    synced = true, device = r.device
+                )
+            )
+        } else if (l.synced && !l.deleted && l.qty != r.qty) {
+            dao.updateSlit(l.copy(qty = r.qty, device = r.device))
+        }
+    }
+    // Dòng đã đồng bộ mà không còn trên Sheet (xoá ở máy khác) -> xoá ở máy này. Bỏ qua khi Sheet trống.
+    if (remote.isNotEmpty()) {
+        val keys = remote.map { slitKey(it.item, it.width, it.length, it.lot) }.toSet()
+        val gone = local.filter { it.synced && !it.deleted && slitKey(it.item, it.width, it.length, it.lot) !in keys }
+            .map { it.id }
+        if (gone.isNotEmpty()) dao.deleteSlitIds(gone)
     }
 }
 

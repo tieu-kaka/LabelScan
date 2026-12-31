@@ -101,3 +101,9 @@ Sau khi sửa script phải **Triển khai → Quản lý triển khai → sửa
 - Đổi tên máy trong Cài đặt (may1, may2…) để biết cuộn nào quét ở máy nào.
 
 (Phần đăng nhập OneDrive bằng Azure trong `OneDrive.kt` không còn được dùng.)
+
+## Phiếu kiểm tồn OCA
+Nút **Xuất phiếu kiểm tồn** (màn hình chính) điền các cuộn đã quét vào biểu mẫu "Kiểm tồn khu vực để hàng OCA, giá treo" (50 dòng/file, quá 50 thì tách file) rồi chia sẻ. Biểu mẫu nằm ở `app/src/main/assets/phieu_kiem_ton.xlsx`; file mẫu trống để in: `Phieu_kiem_ton_OCA_mau.xlsx`.
+
+## Tab Cắt (slit)
+Tab thứ hai trên màn hình chính: quét tem cuộn cắt (`BF/LOT` hoặc `JUMBO NO`), đọc **Tên, Chiều rộng, Chiều dài, Lot jumbo** (bỏ qua SLITTING LOT NO / SLIT NO). Cùng **tên + rộng + dài + lot jumbo** thì gộp một dòng và hỏi **cộng thêm số lượng**. Đồng bộ sang tab `Slit` của Google Sheet (cần dán lại `sheet/Code.gs` và triển khai phiên bản mới). Tem có QR (`TÊN_JUMBO-SLIT`) thì lấy tên và lot từ QR.

@@ -42,6 +42,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,6 +60,11 @@ class MainVM(app: Application) : AndroidViewModel(app) {
     /** Lịch sử quét (không gồm cuộn đã xoá). */
     val rolls = dao.all().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    /** Danh sách nhập hàng, tra theo lot đã chuẩn hoá. */
+    val imports = dao.imports()
+        .map { l -> l.associateBy { it.key } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
     /** Lưu cuộn; nếu Lot No đã có thì thay bản cũ (người dùng đã xác nhận ở hộp thoại). */
     fun save(r: Roll) = viewModelScope.launch {
         val app = getApplication<Application>()
@@ -69,6 +75,37 @@ class MainVM(app: Application) : AndroidViewModel(app) {
             )
         )
         scheduleSync(app)
+    }
+
+    /** Cuộn cắt (slit). */
+    val slits = dao.slits().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** Lưu cuộn cắt: đã có cùng tên + rộng + dài + lot thì CỘNG THÊM [add] vào số lượng. */
+    fun saveSlit(s: Slit, add: Int) = viewModelScope.launch {
+        val app = getApplication<Application>()
+        val old = dao.findSlit(s.item, s.width, s.length, s.lot)
+        val now = System.currentTimeMillis()
+        val dev = Prefs.deviceName(app)
+        if (old == null) {
+            dao.insertSlit(s.copy(id = 0, qty = add, scannedAt = now, synced = false, device = dev, deleted = false))
+        } else {
+            val base = if (old.deleted) 0 else old.qty
+            dao.updateSlit(old.copy(qty = base + add, scannedAt = now, synced = false, device = dev, deleted = false))
+        }
+        scheduleSync(app)
+    }
+
+    fun changeSlitQty(s: Slit, delta: Int) = viewModelScope.launch {
+        val q = (s.qty + delta).coerceAtLeast(1)
+        if (q == s.qty) return@launch
+        val app = getApplication<Application>()
+        dao.updateSlit(s.copy(qty = q, synced = false, scannedAt = System.currentTimeMillis(), device = Prefs.deviceName(app)))
+        scheduleSync(app)
+    }
+
+    fun deleteSlit(s: Slit) = viewModelScope.launch {
+        dao.markSlitDeleted(s.id)
+        scheduleSync(getApplication<Application>())
     }
 
     fun delete(r: Roll) = viewModelScope.launch {
@@ -90,10 +127,20 @@ fun App(vm: MainVM = viewModel()) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val rolls by vm.rolls.collectAsState()
+    val imports by vm.imports.collectAsState()
+
+    val slits by vm.slits.collectAsState()
+    var tab by remember { mutableStateOf(0) }
+    var slitScanning by remember { mutableStateOf(false) }
+    var slitReview by remember { mutableStateOf<SlitParsed?>(null) }
+    var slitToDelete by remember { mutableStateOf<Slit?>(null) }
+    var slitQuery by remember { mutableStateOf("") }
+    var pendingSlitCam by remember { mutableStateOf(false) }
 
     var scanning by remember { mutableStateOf(false) }
     var review by remember { mutableStateOf<ParsedLabel?>(null) }
     var showSettings by remember { mutableStateOf(false) }
+    var showPhieu by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
     var toDelete by remember { mutableStateOf<Roll?>(null) }
@@ -138,8 +185,44 @@ fun App(vm: MainVM = viewModel()) {
         }
     }
 
+    // --- Xuất phiếu "Kiểm tồn khu vực để hàng OCA, giá treo" (50 dòng/file) ---
+    fun sharePhieu(onlyToday: Boolean) {
+        val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val today = dayFmt.format(Date())
+        val list = (if (onlyToday) rolls.filter { dayFmt.format(Date(it.scannedAt)) == today } else rolls)
+            .sortedBy { it.scannedAt }
+        if (list.isEmpty()) {
+            msg = "Không có cuộn nào để xuất"
+            return
+        }
+        val pages = list.chunked(Phieu.ROWS)
+        val dateText = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Date())
+        scope.launch {
+            val files = withContext(Dispatchers.IO) {
+                val dir = File(ctx.cacheDir, "share").apply { mkdirs() }
+                pages.mapIndexed { i, part ->
+                    val name = "Kiem_ton_OCA_$today" + (if (pages.size > 1) "_${i + 1}" else "") + ".xlsx"
+                    File(dir, name).also { f -> f.outputStream().use { Phieu.build(ctx, part, dateText, it) } }
+                }
+            }
+            val uris = ArrayList<android.net.Uri>(
+                files.map { FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", it) }
+            )
+            val send = if (uris.size == 1) {
+                Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            }
+            send.setType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            ctx.startActivity(Intent.createChooser(send, "Gửi phiếu kiểm tồn"))
+        }
+    }
+
     val camPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (ok) scanning = true else msg = "Cần cấp quyền camera"
+        if (ok) {
+            if (pendingSlitCam) slitScanning = true else scanning = true
+        } else msg = "Cần cấp quyền camera"
     }
 
     if (scanning) {
@@ -152,6 +235,18 @@ fun App(vm: MainVM = viewModel()) {
             },
             onClose = { scanning = false }
         )
+    } else if (slitScanning) {
+        SlitCameraScreen(
+            find = { item, w, l, lot -> slits.firstOrNull { it.item == item && it.width == w && it.length == l && it.lot == lot } },
+            onResult = { p ->
+                val dup = p.width != null && p.length != null &&
+                    slits.any { it.item == p.item && it.width == p.width && it.length == p.length && it.lot == p.lot }
+                if (dup) Beep.duplicate(ctx) else Beep.ok(ctx)
+                slitScanning = false
+                slitReview = p
+            },
+            onClose = { slitScanning = false }
+        )
     } else {
         val timeFmt = remember { SimpleDateFormat("HH:mm dd/MM", Locale.getDefault()) }
         Column(Modifier.fillMaxSize().padding(16.dp)) {
@@ -159,13 +254,22 @@ fun App(vm: MainVM = viewModel()) {
                 Text("Label Scan", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
                 TextButton(onClick = { showSettings = true }) { Text("Cài đặt") }
             }
-            Spacer(Modifier.height(4.dp))
-            Button(onClick = {
-                msg = null
-                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
-                    == PackageManager.PERMISSION_GRANTED
-                ) scanning = true else camPerm.launch(Manifest.permission.CAMERA)
-            }) { Text("Quét tem") }
+            TabRow(selectedTabIndex = tab) {
+                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Cuộn") })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Cắt (slit)") })
+            }
+            Spacer(Modifier.height(8.dp))
+            if (tab == 0) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    msg = null
+                    pendingSlitCam = false
+                    if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED
+                    ) scanning = true else camPerm.launch(Manifest.permission.CAMERA)
+                }) { Text("Quét tem") }
+                OutlinedButton(onClick = { msg = null; showPhieu = true }) { Text("Xuất phiếu kiểm tồn") }
+            }
 
             msg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
@@ -193,7 +297,10 @@ fun App(vm: MainVM = viewModel()) {
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 query, { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                label = { Text("Tìm theo lot hoặc tên sản phẩm (${rolls.size} cuộn)") }
+                label = { Text("Tìm theo lot hoặc tên sản phẩm (${rolls.size} cuộn)") },
+                supportingText = {
+                    if (imports.isNotEmpty()) Text("Danh sách nhập hàng: ${imports.size} lot")
+                }
             )
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
@@ -201,12 +308,69 @@ fun App(vm: MainVM = viewModel()) {
             val shown = if (q.isEmpty()) rolls
             else rolls.filter { it.lot.uppercase().contains(q) || it.item.uppercase().contains(q) }
             LazyColumn {
-                items(shown, key = { it.id }) { r -> RollRow(r) { toDelete = r } }
+                items(shown, key = { it.id }) { r ->
+                    RollRow(r, lookupImport(imports, r.lot)?.date) { toDelete = r }
+                }
+            }
+            } else {
+                Button(onClick = {
+                    msg = null
+                    pendingSlitCam = true
+                    if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED
+                    ) slitScanning = true else camPerm.launch(Manifest.permission.CAMERA)
+                }) { Text("Quét tem cắt") }
+
+                msg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
+                Spacer(Modifier.height(8.dp))
+                val slitPending = slits.count { !it.synced }
+                Text(
+                    "Tổng ${slits.sumOf { it.qty }} cuộn · ${slits.size} dòng" +
+                        (if (slitPending > 0) " · $slitPending dòng chờ đồng bộ" else ""),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    slitQuery, { slitQuery = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Tìm theo tên hoặc lot") }
+                )
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                val sq = slitQuery.trim().uppercase()
+                val shownSlits = if (sq.isEmpty()) slits
+                else slits.filter { it.lot.uppercase().contains(sq) || it.item.uppercase().contains(sq) }
+                LazyColumn {
+                    items(shownSlits, key = { it.id }) { s ->
+                        SlitRow(
+                            s,
+                            onMinus = { vm.changeSlitQty(s, -1) },
+                            onPlus = { vm.changeSlitQty(s, 1) },
+                            onDelete = { slitToDelete = s }
+                        )
+                    }
+                }
             }
         }
     }
 
     // --- Hộp thoại ---
+    slitToDelete?.let { s ->
+        AlertDialog(
+            onDismissRequest = { slitToDelete = null },
+            title = { Text("Xoá dòng này?") },
+            text = { Text("${s.item} · ${s.lot}\n${s.width} mm × ${s.length} m · số lượng ${s.qty}") },
+            confirmButton = { Button(onClick = { vm.deleteSlit(s); slitToDelete = null }) { Text("Xoá") } },
+            dismissButton = { TextButton(onClick = { slitToDelete = null }) { Text("Huỷ") } }
+        )
+    }
+    slitReview?.let { p ->
+        SlitReviewDialog(
+            init = p,
+            find = { item, w, l, lot -> slits.firstOrNull { it.item == item && it.width == w && it.length == l && it.lot == lot } },
+            onCancel = { slitReview = null },
+            onSave = { slit, add -> vm.saveSlit(slit, add); slitReview = null; msg = null }
+        )
+    }
     toDelete?.let { r ->
         AlertDialog(
             onDismissRequest = { toDelete = null },
@@ -224,6 +388,33 @@ fun App(vm: MainVM = viewModel()) {
             onSaved = { sheetOn = Prefs.sheetUrl(ctx).isNotBlank() },
             onCheckUpdate = { showSettings = false; msg = null; checkUpdate(true) },
             onShare = { showSettings = false; shareToday() }
+        )
+    }
+
+    if (showPhieu) {
+        val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val today = dayFmt.format(Date())
+        val nToday = rolls.count { dayFmt.format(Date(it.scannedAt)) == today }
+        AlertDialog(
+            onDismissRequest = { showPhieu = false },
+            title = { Text("Xuất phiếu kiểm tồn") },
+            text = {
+                Text(
+                    "Điền các cuộn đã quét vào biểu mẫu \"Kiểm tồn khu vực để hàng OCA, giá treo\" (50 dòng mỗi file; " +
+                        "nhiều hơn 50 cuộn sẽ tách thành nhiều file)."
+                )
+            },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    TextButton(enabled = nToday > 0, onClick = { showPhieu = false; sharePhieu(true) }) {
+                        Text("Hôm nay ($nToday cuộn)")
+                    }
+                    TextButton(enabled = rolls.isNotEmpty(), onClick = { showPhieu = false; sharePhieu(false) }) {
+                        Text("Tất cả (${rolls.size} cuộn)")
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = { showPhieu = false }) { Text("Huỷ") } }
         )
     }
 
@@ -267,6 +458,8 @@ fun App(vm: MainVM = viewModel()) {
         ReviewDialog(
             init = p,
             find = { lot -> rolls.firstOrNull { it.lot == lot } },
+            imp = { lot -> lookupImport(imports, lot) },
+            importsLoaded = imports.isNotEmpty(),
             onCancel = { review = null },
             onSave = { roll -> vm.save(roll); review = null; msg = null }
         )
@@ -274,12 +467,15 @@ fun App(vm: MainVM = viewModel()) {
 }
 
 @Composable
-fun RollRow(r: Roll, onDelete: () -> Unit) {
+fun RollRow(r: Roll, importDate: String?, onDelete: () -> Unit) {
     val fmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("${r.item}  ·  ${r.lot}")
             Text("${r.thickness} µm · ${r.width} mm · ${r.length} m", style = MaterialTheme.typography.bodySmall)
+            if (importDate != null) {
+                Text("Hàng về: ${showDate(importDate)}", style = MaterialTheme.typography.bodySmall)
+            }
             Text(
                 fmt.format(Date(r.scannedAt)) +
                     (if (r.device.isNotBlank()) " · ${r.device}" else "") +
@@ -313,7 +509,10 @@ fun SettingsDialog(
         onSaved()
         scope.launch {
             // Đổi sang Sheet khác thì đẩy lại toàn bộ dữ liệu trong máy
-            if (changed) AppDb.get(ctx).dao().unsyncAll()
+            if (changed) {
+                AppDb.get(ctx).dao().unsyncAll()
+                AppDb.get(ctx).dao().unsyncAllSlits()
+            }
             scheduleSync(ctx)
         }
     }
@@ -360,7 +559,14 @@ fun SettingsDialog(
 }
 
 @Composable
-fun ReviewDialog(init: ParsedLabel, find: (String) -> Roll?, onCancel: () -> Unit, onSave: (Roll) -> Unit) {
+fun ReviewDialog(
+    init: ParsedLabel,
+    find: (String) -> Roll?,
+    imp: (String) -> Import?,
+    importsLoaded: Boolean,
+    onCancel: () -> Unit,
+    onSave: (Roll) -> Unit
+) {
     var item by remember { mutableStateOf(init.item) }
     var lot by remember { mutableStateOf(init.lot) }
     var th by remember { mutableStateOf(init.thickness?.toString() ?: "") }
@@ -377,6 +583,7 @@ fun ReviewDialog(init: ParsedLabel, find: (String) -> Roll?, onCancel: () -> Uni
 
     // Báo trùng: Lot này đã quét và lưu trước đó (ở máy này hoặc máy khác qua Google Sheet)
     val dup = if (lotOk) find(lotKey) else null
+    val arrival = if (lotOk) imp(lotKey) else null
     val same = dup != null && dup.item == item.trim() && dup.thickness == th.toIntOrNull() &&
         dup.width == w.toIntOrNull() && dup.length == len.toIntOrNull()
 
@@ -417,6 +624,32 @@ fun ReviewDialog(init: ParsedLabel, find: (String) -> Roll?, onCancel: () -> Uni
                             )
                         }
                     }
+                }
+
+                if (arrival != null) {
+                    Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.small) {
+                        Column(Modifier.padding(10.dp)) {
+                            Text(
+                                "Hàng về ngày ${showDate(arrival.date)}",
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            val extra = listOf(arrival.maker, arrival.dest).filter { it.isNotBlank() }
+                            if (extra.isNotEmpty()) {
+                                Text(
+                                    extra.joinToString(" → "),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                } else if (importsLoaded && lotOk) {
+                    Text(
+                        "Lot này không có trong danh sách nhập hàng",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
 
                 OutlinedTextField(item, { item = it.uppercase() }, label = { Text("Tên sản phẩm") }, singleLine = true)
@@ -612,4 +845,230 @@ fun CameraScreen(
             }) { Text("Lấy kết quả ngay") }
         }
     }
+}
+
+@Composable
+fun SlitCameraScreen(
+    find: (String, Int, Int, String) -> Slit?,
+    onResult: (SlitParsed) -> Unit,
+    onClose: () -> Unit
+) {
+    val owner = LocalLifecycleOwner.current
+    val session = remember { SlitSession() }
+    var live by remember { mutableStateOf<SlitParsed?>(null) }
+    var frames by remember { mutableStateOf(0) }
+
+    val finished = remember { AtomicBoolean(false) }
+    val busy = remember { AtomicBoolean(false) }
+    val lastTs = remember { LongArray(1) }
+    val executor = remember { Executors.newSingleThreadExecutor() }
+    val camRef = remember { arrayOfNulls<Camera>(1) }
+    val providerRef = remember { arrayOfNulls<ProcessCameraProvider>(1) }
+
+    val analysis = remember {
+        ImageAnalysis.Builder()
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                    ).build()
+            )
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+            .also { a ->
+                a.setAnalyzer(executor) { proxy ->
+                    val now = System.currentTimeMillis()
+                    // ~2 khung/giây, không chồng việc
+                    if (finished.get() || now - lastTs[0] < 500 || !busy.compareAndSet(false, true)) {
+                        proxy.close()
+                        return@setAnalyzer
+                    }
+                    lastTs[0] = now
+                    Scanner.analyzeSlit(proxy) { p ->
+                        busy.set(false)
+                        if (p != null && !finished.get()) {
+                            session.add(p)
+                            live = session.best()
+                            frames = session.frames
+                            if (session.stable() && finished.compareAndSet(false, true)) {
+                                onResult(session.best())
+                            }
+                        }
+                    }
+                }
+            }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            analysis.clearAnalyzer()
+            providerRef[0]?.unbindAll()
+            executor.shutdown()
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { c ->
+                PreviewView(c).also { pv ->
+                    // Chạm vào màn hình để lấy nét
+                    pv.setOnTouchListener { v, ev ->
+                        if (ev.action == MotionEvent.ACTION_UP) {
+                            val pt = pv.meteringPointFactory.createPoint(ev.x, ev.y)
+                            camRef[0]?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(pt).build())
+                            v.performClick()
+                        }
+                        true
+                    }
+                    val fut = ProcessCameraProvider.getInstance(c)
+                    fut.addListener({
+                        val provider = fut.get()
+                        providerRef[0] = provider
+                        val preview = Preview.Builder().build().also { it.setSurfaceProvider(pv.surfaceProvider) }
+                        provider.unbindAll()
+                        camRef[0] = provider.bindToLifecycle(
+                            owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis
+                        )
+                    }, ContextCompat.getMainExecutor(c))
+                }
+            }
+        )
+
+        // Kết quả đang đọc được
+        Surface(
+            modifier = Modifier.align(Alignment.TopCenter).padding(16.dp),
+            color = Color(0xCC000000),
+            shape = MaterialTheme.shapes.medium
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                val p = live
+                Text(
+                    "Giữ yên điện thoại, đưa cả tem vào khung (cách ~20–30 cm). Chạm để lấy nét.",
+                    color = Color.White, style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(4.dp))
+                Text("Tên: ${p?.item?.ifBlank { "…" } ?: "…"}", color = Color.White)
+                Text("Lot jumbo: ${p?.lot?.ifBlank { "…" } ?: "…"}${if (p?.fromQr == true) " (QR)" else ""}", color = Color.White)
+                Text("Rộng ${p?.width ?: "…"} mm · Dài ${p?.length ?: "…"} m", color = Color.White)
+                val pw = p?.width
+                val pl = p?.length
+                val ex = if (p != null && pw != null && pl != null) find(p.item, pw, pl, p.lot) else null
+                if (ex != null) {
+                    Text("⚠ ĐÃ CÓ ${ex.qty} CUỘN GIỐNG HỆT", color = Color(0xFFFF8A80), style = MaterialTheme.typography.titleSmall)
+                }
+                Text("Đang đọc… $frames khung", color = Color.White, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        Row(
+            Modifier.align(Alignment.BottomCenter).padding(24.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            OutlinedButton(onClick = onClose) { Text("Đóng") }
+            Button(enabled = frames > 0, onClick = {
+                if (finished.compareAndSet(false, true)) onResult(session.best())
+            }) { Text("Lấy kết quả ngay") }
+        }
+    }
+}
+
+
+@Composable
+fun SlitRow(s: Slit, onMinus: () -> Unit, onPlus: () -> Unit, onDelete: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("${s.item}  ·  ${s.lot}")
+            Text("${s.width} mm × ${s.length} m", style = MaterialTheme.typography.bodySmall)
+            Text(
+                "Số lượng: ${s.qty}" + (if (s.synced) "  ✓" else "  (chờ đồng bộ)"),
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+        TextButton(onClick = onMinus) { Text("−") }
+        TextButton(onClick = onPlus) { Text("+") }
+        TextButton(onClick = onDelete) { Text("Xoá") }
+    }
+}
+
+@Composable
+fun SlitReviewDialog(
+    init: SlitParsed,
+    find: (String, Int, Int, String) -> Slit?,
+    onCancel: () -> Unit,
+    onSave: (Slit, Int) -> Unit
+) {
+    var item by remember { mutableStateOf(init.item) }
+    var w by remember { mutableStateOf(init.width?.toString() ?: "") }
+    var len by remember { mutableStateOf(init.length?.toString() ?: "") }
+    var lot by remember { mutableStateOf(init.lot) }
+    var qty by remember { mutableStateOf("1") }
+    var showRaw by remember { mutableStateOf(false) }
+
+    val wi = w.toIntOrNull()
+    val li = len.toIntOrNull()
+    val q = qty.toIntOrNull()
+    val itemKey = item.trim().uppercase()
+    val lotKey = lot.trim().uppercase()
+    val keyOk = itemKey.isNotEmpty() && lotKey.isNotEmpty() && wi != null && wi > 0 && li != null && li > 0
+    val valid = keyOk && q != null && q >= 1
+    // Trùng hết (tên + rộng + dài + lot) -> hỏi cộng thêm vào số lượng
+    val dup = if (keyOk) find(itemKey, wi!!, li!!, lotKey) else null
+
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Cuộn cắt (slit)") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (dup != null) {
+                    Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small) {
+                        Column(Modifier.padding(10.dp)) {
+                            Text(
+                                "⚠ ĐÃ CÓ ${dup.qty} CUỘN GIỐNG HỆT",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                "Số lượng nhập bên dưới sẽ được CỘNG THÊM vào dòng này (không tạo dòng mới).",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(item, { item = it.uppercase() }, label = { Text("Tên") }, singleLine = true)
+                OutlinedTextField(
+                    lot, { lot = it.uppercase() }, label = { Text("Lot jumbo (BF/LOT hoặc JUMBO NO)") },
+                    singleLine = true,
+                    supportingText = { if (init.fromQr) Text("Lấy từ mã QR ✓") else Text("Lấy từ OCR – hãy đối chiếu với tem") }
+                )
+                OutlinedTextField(
+                    w, { w = it.filter(Char::isDigit) }, label = { Text("Chiều rộng (mm)") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+                OutlinedTextField(
+                    len, { len = it.filter(Char::isDigit) }, label = { Text("Chiều dài (m)") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+                OutlinedTextField(
+                    qty, { qty = it.filter(Char::isDigit) },
+                    label = { Text(if (dup != null) "Số lượng thêm" else "Số lượng") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+                TextButton(onClick = { showRaw = !showRaw }) {
+                    Text(if (showRaw) "Ẩn chữ OCR" else "Xem chữ OCR đọc được")
+                }
+                if (showRaw) Text(init.raw.ifBlank { "(trống)" }, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            Button(enabled = valid, onClick = {
+                onSave(Slit(item = itemKey, width = wi!!, length = li!!, lot = lotKey, qty = q!!), q!!)
+            }) { Text(if (dup != null) "Cộng thêm" else "Lưu") }
+        },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Huỷ") } }
+    )
 }

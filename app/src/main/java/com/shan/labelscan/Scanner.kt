@@ -5,6 +5,7 @@ import androidx.camera.core.ImageProxy
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
@@ -17,7 +18,7 @@ object Scanner {
      * (null nếu khung này đọc lỗi). [onResult] chạy trên luồng chính.
      */
     @OptIn(ExperimentalGetImage::class)
-    fun analyze(proxy: ImageProxy, onResult: (ParsedLabel?) -> Unit) {
+    private fun <T> process(proxy: ImageProxy, parse: (Text, List<String>) -> T, onResult: (T?) -> Unit) {
         val media = proxy.image
         if (media == null) {
             proxy.close()
@@ -28,11 +29,11 @@ object Scanner {
         val tText = recognizer.process(img)
         val tCode = barcodes.process(img)
         Tasks.whenAllComplete(tText, tCode).addOnCompleteListener {
-            var result: ParsedLabel? = null
+            var result: T? = null
             try {
                 if (tText.isSuccessful) {
                     val qr = if (tCode.isSuccessful) tCode.result.mapNotNull { b -> b.rawValue } else emptyList()
-                    result = LabelParser.parse(tText.result, qr)
+                    result = parse(tText.result, qr)
                 }
             } catch (_: Exception) {
             } finally {
@@ -41,4 +42,12 @@ object Scanner {
             onResult(result)
         }
     }
+
+    /** Tem cuộn thường (Shan Light, Hefei Lucky, SHFILMS…). */
+    fun analyze(proxy: ImageProxy, onResult: (ParsedLabel?) -> Unit) =
+        process(proxy, { t, q -> LabelParser.parse(t, q) }, onResult)
+
+    /** Tem cuộn cắt (slit): tên, rộng × dài, lot jumbo. */
+    fun analyzeSlit(proxy: ImageProxy, onResult: (SlitParsed?) -> Unit) =
+        process(proxy, { t, q -> SlitParser.parse(t, q) }, onResult)
 }

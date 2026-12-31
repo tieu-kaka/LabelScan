@@ -10,12 +10,15 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 
+/** Âm báo + rung khi quét xong. Âm đi theo âm lượng media của máy. */
 object Beep {
+    /** Quét xong, lot mới: một tiếng bíp. */
     fun ok(c: Context) {
         play(ToneGenerator.TONE_PROP_BEEP, 300)
         vibrate(c, longArrayOf(0, 120))
     }
 
+    /** Lot đã quét rồi: tiếng báo lỗi dài + rung hai nhịp. */
     fun duplicate(c: Context) {
         play(ToneGenerator.TONE_SUP_ERROR, 700)
         vibrate(c, longArrayOf(0, 200, 120, 200))

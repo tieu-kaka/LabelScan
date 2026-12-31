@@ -169,7 +169,7 @@ object LabelParser {
     }
 
     /** Dòng chữ nằm ngay bên dưới dòng nhãn (cùng cột). */
-    private fun valueBelow(lines: List<Text.Line>, label: Regex): String? {
+    internal fun valueBelow(lines: List<Text.Line>, label: Regex): String? {
         val lab = lines.firstOrNull { label.containsMatchIn(it.text) } ?: return null
         val lb = lab.boundingBox ?: return null
         return lines
@@ -185,7 +185,7 @@ object LabelParser {
     }
 
     /** Chữ đứng sau nhãn trên cùng dòng ("Lot.No. B2607…"), hoặc dòng nằm bên phải nhãn (cùng hàng). */
-    private fun valueRight(lines: List<Text.Line>, label: Regex): String? {
+    internal fun valueRight(lines: List<Text.Line>, label: Regex): String? {
         val lab = lines.firstOrNull { label.containsMatchIn(it.text) } ?: return null
         label.find(lab.text)?.let { m ->
             val rest = lab.text.substring(m.range.last + 1).trim()
