@@ -90,7 +90,10 @@ class MainVM(app: Application) : AndroidViewModel(app) {
             dao.insertSlit(s.copy(id = 0, qty = add, scannedAt = now, synced = false, device = dev, deleted = false))
         } else {
             val base = if (old.deleted) 0 else old.qty
-            dao.updateSlit(old.copy(qty = base + add, scannedAt = now, synced = false, device = dev, deleted = false))
+            val th = if (s.thickness > 0) s.thickness else old.thickness
+            dao.updateSlit(
+                old.copy(qty = base + add, thickness = th, scannedAt = now, synced = false, device = dev, deleted = false)
+            )
         }
         scheduleSync(app)
     }
@@ -141,6 +144,7 @@ fun App(vm: MainVM = viewModel()) {
     var review by remember { mutableStateOf<ParsedLabel?>(null) }
     var showSettings by remember { mutableStateOf(false) }
     var showPhieu by remember { mutableStateOf(false) }
+    var phieuSlit by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
     var toDelete by remember { mutableStateOf<Roll?>(null) }
@@ -186,11 +190,16 @@ fun App(vm: MainVM = viewModel()) {
     }
 
     // --- Xuất phiếu "Kiểm tồn khu vực để hàng OCA, giá treo" (50 dòng/file) ---
-    fun sharePhieu(onlyToday: Boolean) {
+    fun sharePhieu(onlyToday: Boolean, fromSlit: Boolean) {
         val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val today = dayFmt.format(Date())
-        val list = (if (onlyToday) rolls.filter { dayFmt.format(Date(it.scannedAt)) == today } else rolls)
-            .sortedBy { it.scannedAt }
+        val all: List<Pair<Long, PhieuRow>> =
+            if (fromSlit) slits.map { it.scannedAt to it.toPhieuRow() }
+            else rolls.map { it.scannedAt to it.toPhieuRow() }
+        val list = all
+            .filter { !onlyToday || dayFmt.format(Date(it.first)) == today }
+            .sortedBy { it.first }
+            .map { it.second }
         if (list.isEmpty()) {
             msg = "Không có cuộn nào để xuất"
             return
@@ -201,7 +210,7 @@ fun App(vm: MainVM = viewModel()) {
             val files = withContext(Dispatchers.IO) {
                 val dir = File(ctx.cacheDir, "share").apply { mkdirs() }
                 pages.mapIndexed { i, part ->
-                    val name = "Kiem_ton_OCA_$today" + (if (pages.size > 1) "_${i + 1}" else "") + ".xlsx"
+                    val name = "Kiem_ton_OCA_" + (if (fromSlit) "Cat_" else "") + today + (if (pages.size > 1) "_${i + 1}" else "") + ".xlsx"
                     File(dir, name).also { f -> f.outputStream().use { Phieu.build(ctx, part, dateText, it) } }
                 }
             }
@@ -268,7 +277,7 @@ fun App(vm: MainVM = viewModel()) {
                         == PackageManager.PERMISSION_GRANTED
                     ) scanning = true else camPerm.launch(Manifest.permission.CAMERA)
                 }) { Text("Quét tem") }
-                OutlinedButton(onClick = { msg = null; showPhieu = true }) { Text("Xuất phiếu kiểm tồn") }
+                OutlinedButton(onClick = { msg = null; phieuSlit = false; showPhieu = true }) { Text("Xuất phiếu kiểm tồn") }
             }
 
             msg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -320,6 +329,7 @@ fun App(vm: MainVM = viewModel()) {
                         == PackageManager.PERMISSION_GRANTED
                     ) slitScanning = true else camPerm.launch(Manifest.permission.CAMERA)
                 }) { Text("Quét tem cắt") }
+                OutlinedButton(onClick = { msg = null; phieuSlit = true; showPhieu = true }) { Text("Xuất phiếu kiểm tồn") }
 
                 msg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
@@ -394,23 +404,34 @@ fun App(vm: MainVM = viewModel()) {
     if (showPhieu) {
         val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val today = dayFmt.format(Date())
-        val nToday = rolls.count { dayFmt.format(Date(it.scannedAt)) == today }
+        val nToday = if (phieuSlit) slits.count { dayFmt.format(Date(it.scannedAt)) == today }
+        else rolls.count { dayFmt.format(Date(it.scannedAt)) == today }
+        val nAll = if (phieuSlit) slits.size else rolls.size
         AlertDialog(
             onDismissRequest = { showPhieu = false },
             title = { Text("Xuất phiếu kiểm tồn") },
             text = {
-                Text(
-                    "Điền các cuộn đã quét vào biểu mẫu \"Kiểm tồn khu vực để hàng OCA, giá treo\" (50 dòng mỗi file; " +
-                        "nhiều hơn 50 cuộn sẽ tách thành nhiều file)."
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!phieuSlit) Button(onClick = {}) { Text("Cuộn") }
+                        else OutlinedButton(onClick = { phieuSlit = false }) { Text("Cuộn") }
+                        if (phieuSlit) Button(onClick = {}) { Text("Cắt (slit)") }
+                        else OutlinedButton(onClick = { phieuSlit = true }) { Text("Cắt (slit)") }
+                    }
+                    Text(
+                        "Điền vào biểu mẫu \"Kiểm tồn khu vực để hàng OCA, giá treo\" (50 dòng mỗi file; " +
+                            "nhiều hơn sẽ tách thành nhiều file)." +
+                            if (phieuSlit) " Số lượng ghi ở cột Ghi chú." else ""
+                    )
+                }
             },
             confirmButton = {
                 Column(horizontalAlignment = Alignment.End) {
-                    TextButton(enabled = nToday > 0, onClick = { showPhieu = false; sharePhieu(true) }) {
-                        Text("Hôm nay ($nToday cuộn)")
+                    TextButton(enabled = nToday > 0, onClick = { showPhieu = false; sharePhieu(true, phieuSlit) }) {
+                        Text("Hôm nay ($nToday dòng)")
                     }
-                    TextButton(enabled = rolls.isNotEmpty(), onClick = { showPhieu = false; sharePhieu(false) }) {
-                        Text("Tất cả (${rolls.size} cuộn)")
+                    TextButton(enabled = nAll > 0, onClick = { showPhieu = false; sharePhieu(false, phieuSlit) }) {
+                        Text("Tất cả ($nAll dòng)")
                     }
                 }
             },
@@ -979,7 +1000,10 @@ fun SlitRow(s: Slit, onMinus: () -> Unit, onPlus: () -> Unit, onDelete: () -> Un
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("${s.item}  ·  ${s.lot}")
-            Text("${s.width} mm × ${s.length} m", style = MaterialTheme.typography.bodySmall)
+            Text(
+                (if (s.thickness > 0) "${s.thickness} µm · " else "") + "${s.width} mm × ${s.length} m",
+                style = MaterialTheme.typography.bodySmall
+            )
             Text(
                 "Số lượng: ${s.qty}" + (if (s.synced) "  ✓" else "  (chờ đồng bộ)"),
                 style = MaterialTheme.typography.bodyMedium
@@ -998,6 +1022,7 @@ fun SlitReviewDialog(
     onCancel: () -> Unit,
     onSave: (Slit, Int) -> Unit
 ) {
+    val ctx = LocalContext.current
     var item by remember { mutableStateOf(init.item) }
     var w by remember { mutableStateOf(init.width?.toString() ?: "") }
     var len by remember { mutableStateOf(init.length?.toString() ?: "") }
@@ -1005,13 +1030,19 @@ fun SlitReviewDialog(
     var qty by remember { mutableStateOf("1") }
     var showRaw by remember { mutableStateOf(false) }
 
+    val itemKey = item.trim().uppercase()
+    // Độ dày đã nhớ cho tên này (tối đa 2, lần gần nhất đứng đầu); tự điền sẵn độ dày lần trước
+    val memory = remember(itemKey) { Prefs.slitThicks(ctx, itemKey) }
+    var th by remember { mutableStateOf(Prefs.slitThicks(ctx, init.item.trim().uppercase()).firstOrNull()?.toString() ?: "") }
+
     val wi = w.toIntOrNull()
     val li = len.toIntOrNull()
     val q = qty.toIntOrNull()
-    val itemKey = item.trim().uppercase()
-    val lotKey = lot.trim().uppercase()
+    val ti = th.toIntOrNull()
+    val thOk = th.isEmpty() || (ti != null && ti in 1..500)
+    val lotKey = SlitParser.normalizeLot(lot)          // 261126-13 -> SJA261126-13
     val keyOk = itemKey.isNotEmpty() && lotKey.isNotEmpty() && wi != null && wi > 0 && li != null && li > 0
-    val valid = keyOk && q != null && q >= 1
+    val valid = keyOk && q != null && q >= 1 && thOk
     // Trùng hết (tên + rộng + dài + lot) -> hỏi cộng thêm vào số lượng
     val dup = if (keyOk) find(itemKey, wi!!, li!!, lotKey) else null
 
@@ -1043,7 +1074,15 @@ fun SlitReviewDialog(
                 OutlinedTextField(
                     lot, { lot = it.uppercase() }, label = { Text("Lot jumbo (BF/LOT hoặc JUMBO NO)") },
                     singleLine = true,
-                    supportingText = { if (init.fromQr) Text("Lấy từ mã QR ✓") else Text("Lấy từ OCR – hãy đối chiếu với tem") }
+                    supportingText = {
+                        Text(
+                            when {
+                                lotKey != lot.trim() -> "Sẽ lưu thành $lotKey"
+                                init.fromQr -> "Lấy từ mã QR ✓"
+                                else -> "Lấy từ OCR – hãy đối chiếu với tem"
+                            }
+                        )
+                    }
                 )
                 OutlinedTextField(
                     w, { w = it.filter(Char::isDigit) }, label = { Text("Chiều rộng (mm)") }, singleLine = true,
@@ -1052,6 +1091,49 @@ fun SlitReviewDialog(
                 OutlinedTextField(
                     len, { len = it.filter(Char::isDigit) }, label = { Text("Chiều dài (m)") }, singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+
+                // Độ dày: gợi ý dùng lại độ dày đã nhớ cho tên này
+                if (memory.isNotEmpty()) {
+                    Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.small) {
+                        Column(Modifier.padding(10.dp)) {
+                            Text(
+                                "Dùng lại độ dày đã nhớ cho $itemKey?",
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Row(
+                                Modifier.padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                memory.forEachIndexed { idx, t ->
+                                    val label = "$t µm" + if (idx == 0) " · lần trước" else ""
+                                    if (th == t.toString()) {
+                                        Button(onClick = { th = t.toString() }, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                                            Text(label)
+                                        }
+                                    } else {
+                                        OutlinedButton(onClick = { th = t.toString() }, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                                OutlinedButton(onClick = { th = "" }, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                                    Text("Số khác")
+                                }
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    th, { th = it.filter(Char::isDigit) }, label = { Text("Độ dày (µm) – không bắt buộc") },
+                    singleLine = true, isError = !thOk,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    supportingText = {
+                        if (ti != null && ti in 1..500 && itemKey.isNotEmpty() && ti !in memory) {
+                            Text("💾 Sẽ ghi nhớ $ti µm cho $itemKey (nhớ tối đa 2 độ dày mỗi tên)")
+                        }
+                    }
                 )
                 OutlinedTextField(
                     qty, { qty = it.filter(Char::isDigit) },
@@ -1066,7 +1148,12 @@ fun SlitReviewDialog(
         },
         confirmButton = {
             Button(enabled = valid, onClick = {
-                onSave(Slit(item = itemKey, width = wi!!, length = li!!, lot = lotKey, qty = q!!), q!!)
+                val t = ti ?: 0
+                if (t > 0) Prefs.rememberSlitThick(ctx, itemKey, t)
+                onSave(
+                    Slit(item = itemKey, width = wi!!, length = li!!, lot = lotKey, qty = q!!, thickness = t),
+                    q!!
+                )
             }) { Text(if (dup != null) "Cộng thêm" else "Lưu") }
         },
         dismissButton = { TextButton(onClick = onCancel) { Text("Huỷ") } }

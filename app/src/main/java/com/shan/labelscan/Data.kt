@@ -30,6 +30,7 @@ data class Slit(
     val length: Int,         // Chiều dài (m)
     val lot: String,         // BF/LOT hoặc JUMBO NO, đúng như in trên tem
     val qty: Int = 1,        // Số lượng cuộn
+    @ColumnInfo(defaultValue = "0") val thickness: Int = 0,   // Độ dày (µm), 0 = chưa nhập
     val scannedAt: Long = System.currentTimeMillis(),
     val synced: Boolean = false,
     val device: String = "",
@@ -173,7 +174,13 @@ private val MIGRATION_3_4 = object : Migration(3, 4) {
     }
 }
 
-@Database(entities = [Roll::class, Import::class, Slit::class], version = 4, exportSchema = false)
+private val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE slits ADD COLUMN thickness INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+@Database(entities = [Roll::class, Import::class, Slit::class], version = 5, exportSchema = false)
 abstract class AppDb : RoomDatabase() {
     abstract fun dao(): RollDao
 
@@ -181,7 +188,7 @@ abstract class AppDb : RoomDatabase() {
         @Volatile private var inst: AppDb? = null
         fun get(c: Context): AppDb = inst ?: synchronized(this) {
             inst ?: Room.databaseBuilder(c.applicationContext, AppDb::class.java, "labelscan.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build().also { inst = it }
         }
     }

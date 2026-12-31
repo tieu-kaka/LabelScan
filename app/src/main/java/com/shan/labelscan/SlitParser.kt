@@ -35,6 +35,12 @@ object SlitParser {
     private val ITEM = Regex("^[A-Z][A-Z0-9]{1,5}(?:-[A-Z0-9]{1,8}){1,3}$")
     private val NAME_LABEL = Regex("T[ÊE]N\\s*\\)|\\bNAME\\b", IC)
 
+    /** Lot không có chữ đứng đầu (261126-13) thì thêm SJA -> SJA261126-13; để hai kiểu tem gộp đúng một lot. */
+    fun normalizeLot(lot: String): String {
+        val l = lot.trim().uppercase()
+        return if (Regex("^\\d{6}-\\d{1,3}$").matches(l)) "SJA$l" else l
+    }
+
     private fun cleanItem(s: String?): String? = s?.uppercase()
         ?.split(Regex("[\\s_]+"))
         ?.map { tok -> tok.filter { it.isLetterOrDigit() || it == '-' }.trim('-') }
@@ -70,7 +76,7 @@ object SlitParser {
             item = qItem.ifEmpty { itemOcr },
             width = width,
             length = length,
-            lot = qLot.ifEmpty { lotOcr },
+            lot = normalizeLot(qLot.ifEmpty { lotOcr }),
             fromQr = qLot.isNotEmpty(),
             raw = raw
         )

@@ -7,7 +7,7 @@ const SHEET_NAME = 'Rolls';
 const IMPORT_SHEET = 'Imports';
 const IMPORT_HEADERS = ['Lot No', 'Ngày nhập (yyyy-MM-dd)', 'Nhà sản xuất', 'Đích đến', 'Tên sản phẩm', 'Độ dày', 'Chiều rộng', 'Chiều dài'];
 const SLIT_SHEET = 'Slit';
-const SLIT_HEADERS = ['Tên sản phẩm', 'Chiều rộng (mm)', 'Chiều dài (m)', 'Lot jumbo', 'Số lượng', 'Thời gian quét', 'Máy'];
+const SLIT_HEADERS = ['Tên sản phẩm', 'Chiều rộng (mm)', 'Chiều dài (m)', 'Lot jumbo', 'Số lượng', 'Thời gian quét', 'Máy', 'Độ dày (µm)'];
 const HEADERS = ['Tên sản phẩm', 'Lot No', 'Độ dày (µm)', 'Chiều rộng (mm)', 'Chiều dài (m)', 'Thời gian quét', 'Máy'];
 
 function sheet_() {
@@ -33,6 +33,7 @@ function slitSheet_() {
     sh.getRange('D:D').setNumberFormat('@');                    // Lot jumbo luôn là chữ
     sh.getRange('F:F').setNumberFormat('dd/MM/yyyy HH:mm:ss');
   }
+  if (String(sh.getRange(1, 8).getValue()) === '') sh.getRange(1, 8).setValue(SLIT_HEADERS[7]);   // sheet cũ chưa có cột Độ dày
   return sh;
 }
 
@@ -79,7 +80,7 @@ function doGet(e) {
   if (e.parameter.action === 'slits') {
     const ssh = slitSheet_();
     const k = ssh.getLastRow() - 1;
-    const sv = k > 0 ? ssh.getRange(2, 1, k, 7).getValues() : [];
+    const sv = k > 0 ? ssh.getRange(2, 1, k, 8).getValues() : [];
     const srows = sv
       .filter(function (r) { return String(r[0]).trim() !== '' && String(r[3]).trim() !== ''; })
       .map(function (r) {
@@ -87,7 +88,7 @@ function doGet(e) {
           item: String(r[0]).trim(), width: Number(r[1]) || 0, length: Number(r[2]) || 0,
           lot: String(r[3]).trim(), qty: Number(r[4]) || 0,
           scannedAt: r[5] instanceof Date ? r[5].getTime() : (Number(r[5]) || 0),
-          device: String(r[6])
+          device: String(r[6]), thickness: Number(r[7]) || 0
         };
       });
     return json_({ ok: true, rows: srows });
@@ -141,9 +142,9 @@ function doPost(e) {
         if (op.op === 'delete') {
           if (idx >= 0) { ssh.deleteRow(idx + 2); keys.splice(idx, 1); cnt++; }
         } else {
-          const row = [op.item, op.width, op.length, op.lot, op.qty, new Date(op.scannedAt), op.device];
+          const row = [op.item, op.width, op.length, op.lot, op.qty, new Date(op.scannedAt), op.device, op.thickness || ''];
           if (idx >= 0) {
-            ssh.getRange(idx + 2, 1, 1, 7).setValues([row]);
+            ssh.getRange(idx + 2, 1, 1, 8).setValues([row]);
           } else {
             ssh.appendRow(row);
             keys.push(key);

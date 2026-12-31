@@ -34,6 +34,16 @@ object Prefs {
         if (clean.isNotEmpty()) sp(c).edit().putString("device", clean).apply()
     }
 
+    /** Độ dày đã nhập cho từng tên sản phẩm của tab Cắt (nhớ tối đa 2, mới nhất đứng đầu). */
+    fun slitThicks(c: Context, item: String): List<Int> =
+        (sp(c).getString("slit_th_$item", "") ?: "").split(",").mapNotNull { it.toIntOrNull() }
+
+    fun rememberSlitThick(c: Context, item: String, t: Int) {
+        if (t <= 0 || item.isBlank()) return
+        val list = (listOf(t) + slitThicks(c, item).filter { it != t }).take(2)
+        sp(c).edit().putString("slit_th_$item", list.joinToString(",")).apply()
+    }
+
     fun lastSync(c: Context): Long = sp(c).getLong("last_sync", 0)
     fun lastError(c: Context): String? = sp(c).getString("last_error", null)
     fun setSyncResult(c: Context, error: String?) {
@@ -100,7 +110,7 @@ object Sheets {
 
     data class SlitRemote(
         val item: String, val width: Int, val length: Int, val lot: String,
-        val qty: Int, val scannedAt: Long, val device: String
+        val qty: Int, val scannedAt: Long, val device: String, val thickness: Int = 0
     )
 
     data class ImportRow(val lot: String, val date: String, val maker: String, val dest: String)
@@ -138,7 +148,8 @@ object Sheets {
             val o = arr.getJSONObject(i)
             SlitRemote(
                 o.optString("item"), num(o, "width"), num(o, "length"), o.optString("lot"),
-                num(o, "qty"), (o.opt("scannedAt") as? Number)?.toLong() ?: 0L, o.optString("device")
+                num(o, "qty"), (o.opt("scannedAt") as? Number)?.toLong() ?: 0L, o.optString("device"),
+                num(o, "thickness")
             )
         }.filter { it.item.isNotBlank() && it.lot.isNotBlank() && it.width > 0 && it.length > 0 && it.qty > 0 }
     }
@@ -149,7 +160,10 @@ object Sheets {
             val o = JSONObject()
             o.put("op", if (s.deleted) "delete" else "upsert")
                 .put("item", s.item).put("width", s.width).put("length", s.length).put("lot", s.lot)
-            if (!s.deleted) o.put("qty", s.qty).put("scannedAt", s.scannedAt).put("device", s.device)
+            if (!s.deleted) {
+                o.put("qty", s.qty).put("thickness", s.thickness)
+                    .put("scannedAt", s.scannedAt).put("device", s.device)
+            }
             ops.put(o)
         }
         call(url, "POST", JSONObject().put("secret", secret).put("slitOps", ops).toString())
@@ -269,12 +283,13 @@ private suspend fun syncSlits(c: Context, url: String, secret: String) {
             dao.insertSlit(
                 Slit(
                     item = r.item, width = r.width, length = r.length, lot = r.lot, qty = r.qty,
+                    thickness = r.thickness,
                     scannedAt = if (r.scannedAt > 0) r.scannedAt else System.currentTimeMillis(),
                     synced = true, device = r.device
                 )
             )
-        } else if (l.synced && !l.deleted && l.qty != r.qty) {
-            dao.updateSlit(l.copy(qty = r.qty, device = r.device))
+        } else if (l.synced && !l.deleted && (l.qty != r.qty || l.thickness != r.thickness)) {
+            dao.updateSlit(l.copy(qty = r.qty, thickness = r.thickness, device = r.device))
         }
     }
     // Dòng đã đồng bộ mà không còn trên Sheet (xoá ở máy khác) -> xoá ở máy này. Bỏ qua khi Sheet trống.
